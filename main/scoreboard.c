@@ -1,16 +1,46 @@
 #include "scoreboard.h"
+#include "data_collection.h"
 #include "freertos/queue.h"
 #include "esp_log.h"
 
+#include <stdio.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
 #define MAX_SCREENS 16
+#define BOX_SCORE_COLUMN_COUNT 7
 
 static const char *TAG = "SCOREBOARD";
 static QueueHandle_t navigation_queue;
+
+enum {
+    NAVIGATE_PREVIOUS = -1,
+    NAVIGATE_NEXT = 1,
+    NAVIGATE_TOGGLE_BOX_SCORE = 2,
+    NAVIGATE_SCROLL_UP = 3,
+    NAVIGATE_SCROLL_DOWN = 4,
+};
+
+typedef struct {
+    char game_id[ESPN_GAME_ID_SIZE];
+    bool fetch_attempted;
+    bool available;
+    box_score_team_t away;
+    box_score_team_t home;
+} box_score_cache_entry_t;
 
 static lv_obj_t *games_list_screen;
 static lv_obj_t *games_list;
 
 static lv_obj_t *scoreboard_screens[MAX_SCREENS];
+static lv_obj_t *box_score_screens[MAX_SCREENS];
+static lv_obj_t *box_score_scroll[MAX_SCREENS];
+static lv_obj_t *box_score_status[MAX_SCREENS];
+static lv_obj_t *box_score_away_table[MAX_SCREENS];
+static lv_obj_t *box_score_home_table[MAX_SCREENS];
+static char box_score_game_ids[MAX_SCREENS][ESPN_GAME_ID_SIZE];
+static box_score_cache_entry_t box_score_cache[MAX_SCREENS];
 
 static lv_obj_t *away_logo_img[MAX_SCREENS];
 static lv_obj_t *away_score_label[MAX_SCREENS];
@@ -24,6 +54,250 @@ static lv_obj_t *status_label[MAX_SCREENS]; // quarter + clock, or "FINAL"
 static lv_obj_t *venue_label[MAX_SCREENS];
 
 static int num_screens = 0;
+
+static void free_game_batch(game_batch_t *batch) {
+    if (!batch || !batch->games) return;
+
+    for (int i = 0; i < batch->count; i++) {
+        free((void *)batch->games[i].displayClock);
+        free((void *)batch->games[i].home_team);
+        free((void *)batch->games[i].away_team);
+        free((void *)batch->games[i].gameID);
+        free((void *)batch->games[i].venue);
+    }
+    free(batch->games);
+    memset(batch, 0, sizeof(*batch));
+}
+
+static box_score_cache_entry_t *find_box_score_cache(const char *game_id,
+                                                      bool create) {
+    if (!game_id || game_id[0] == '\0') return NULL;
+
+    box_score_cache_entry_t *empty_entry = NULL;
+    for (int i = 0; i < MAX_SCREENS; i++) {
+        if (strcmp(box_score_cache[i].game_id, game_id) == 0) {
+            return &box_score_cache[i];
+        }
+        if (!empty_entry && box_score_cache[i].game_id[0] == '\0') {
+            empty_entry = &box_score_cache[i];
+        }
+    }
+
+    if (!create || !empty_entry) {
+        if (create) ESP_LOGE(TAG, "Box-score cache is full");
+        return NULL;
+    }
+
+    snprintf(empty_entry->game_id, sizeof(empty_entry->game_id), "%s",
+             game_id);
+    return empty_entry;
+}
+
+static void publish_selected_game(const game_batch_t *batch, int screen,
+                                  uint32_t *selection_generation,
+                                  char published_game_id[ESPN_GAME_ID_SIZE],
+                                  bool invalidate_pending_updates,
+                                  bool box_score_open) {
+    const game_stats_t *game = NULL;
+    if (batch && batch->games && screen >= 0 && screen < batch->count) {
+        game = &batch->games[screen];
+    }
+
+    const char *game_id = game && game->gameID ? game->gameID : "";
+    size_t game_id_length = strlen(game_id);
+    if (game_id_length >= ESPN_GAME_ID_SIZE) {
+        ESP_LOGE(TAG, "Selected game ID is too long");
+        game = NULL;
+        game_id = "";
+        game_id_length = 0;
+    }
+
+    bool selection_changed =
+        strcmp(published_game_id, game_id) != 0;
+    if (selection_changed || invalidate_pending_updates) {
+        (*selection_generation)++;
+        memcpy(published_game_id, game_id, game_id_length);
+        published_game_id[game_id_length] = '\0';
+    }
+
+    box_score_cache_entry_t *cache =
+        game ? find_box_score_cache(game_id, box_score_open) : NULL;
+    bool request_summary = box_score_open && cache && !cache->available &&
+                           !cache->fetch_attempted;
+    if (request_summary) cache->fetch_attempted = true;
+    data_collection_set_selected_game(game, *selection_generation,
+                                      request_summary);
+}
+
+static void set_box_score_table(lv_obj_t *table,
+                                const box_score_team_t *team) {
+    lv_table_set_row_cnt(table, team->player_count + 1);
+    lv_table_set_cell_value(table, 0, 0, "PLAYER");
+    lv_table_set_cell_value(table, 0, 1, "MIN");
+    lv_table_set_cell_value(table, 0, 2, "PTS");
+    lv_table_set_cell_value(table, 0, 3, "REB");
+    lv_table_set_cell_value(table, 0, 4, "AST");
+    lv_table_set_cell_value(table, 0, 5, "STL");
+    lv_table_set_cell_value(table, 0, 6, "BLK");
+
+    for (uint8_t player_index = 0; player_index < team->player_count;
+         player_index++) {
+        const box_score_player_t *player = &team->players[player_index];
+        uint16_t row = player_index + 1;
+        lv_table_set_cell_value(table, row, 0, player->short_name);
+        lv_table_set_cell_value(table, row, 1, player->minutes);
+        lv_table_set_cell_value(table, row, 2, player->points);
+        lv_table_set_cell_value(table, row, 3, player->rebounds);
+        lv_table_set_cell_value(table, row, 4, player->assists);
+        lv_table_set_cell_value(table, row, 5, player->steals);
+        lv_table_set_cell_value(table, row, 6, player->blocks);
+    }
+}
+
+static void render_box_score(int screen) {
+    box_score_cache_entry_t *cache =
+        find_box_score_cache(box_score_game_ids[screen], false);
+    if (!cache || !cache->available) {
+        lv_label_set_text(box_score_status[screen],
+                          "Loading box score...");
+        box_score_team_t empty_team = {0};
+        set_box_score_table(box_score_away_table[screen], &empty_team);
+        set_box_score_table(box_score_home_table[screen], &empty_team);
+        return;
+    }
+
+    lv_label_set_text(box_score_status[screen], "");
+    set_box_score_table(box_score_away_table[screen],
+                        &cache->away);
+    set_box_score_table(box_score_home_table[screen],
+                        &cache->home);
+}
+
+static void box_score_ui_init(int screen) {
+    box_score_screens[screen] = lv_obj_create(NULL);
+    lv_obj_set_style_bg_opa(box_score_screens[screen], LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(box_score_screens[screen], lv_color_white(), 0);
+    lv_obj_set_style_pad_all(box_score_screens[screen], 10, 0);
+    lv_obj_set_flex_flow(box_score_screens[screen], LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(box_score_screens[screen], LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
+
+    lv_obj_t *title = lv_label_create(box_score_screens[screen]);
+    lv_label_set_text(title, "BOX SCORE");
+    lv_obj_set_style_text_font(title, &lv_font_montserrat_16, 0);
+    lv_obj_set_style_text_color(title, lv_color_hex(0x111111), 0);
+
+    box_score_status[screen] = lv_label_create(box_score_screens[screen]);
+    lv_obj_set_style_text_font(box_score_status[screen],
+                               &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(box_score_status[screen],
+                                lv_color_hex(0x555555), 0);
+
+    box_score_scroll[screen] = lv_obj_create(box_score_screens[screen]);
+    lv_obj_set_size(box_score_scroll[screen], LV_PCT(100), 260);
+    lv_obj_set_style_bg_opa(box_score_scroll[screen], LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(box_score_scroll[screen], 0, 0);
+    lv_obj_set_style_pad_all(box_score_scroll[screen], 0, 0);
+    lv_obj_set_flex_flow(box_score_scroll[screen], LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(box_score_scroll[screen], LV_FLEX_ALIGN_START,
+                          LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_START);
+    lv_obj_set_scroll_dir(box_score_scroll[screen], LV_DIR_VER);
+
+    lv_obj_t *away_heading = lv_label_create(box_score_scroll[screen]);
+    lv_label_set_text(away_heading, "AWAY");
+    lv_obj_set_style_text_font(away_heading, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(away_heading, lv_color_hex(0x111111), 0);
+
+    box_score_away_table[screen] = lv_table_create(box_score_scroll[screen]);
+    lv_table_set_col_cnt(box_score_away_table[screen],
+                         BOX_SCORE_COLUMN_COUNT);
+    lv_table_set_col_width(box_score_away_table[screen], 0, 142);
+    for (uint16_t column = 1; column < BOX_SCORE_COLUMN_COUNT; column++) {
+        lv_table_set_col_width(box_score_away_table[screen], column, 44);
+    }
+    lv_obj_set_style_text_font(box_score_away_table[screen],
+                               &lv_font_montserrat_14, LV_PART_ITEMS);
+    lv_obj_set_style_text_color(box_score_away_table[screen],
+                                lv_color_hex(0x111111), LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(box_score_away_table[screen],
+                              lv_color_white(), LV_PART_ITEMS);
+    lv_obj_set_style_border_width(box_score_away_table[screen], 0,
+                                  LV_PART_ITEMS);
+
+    lv_obj_t *home_heading = lv_label_create(box_score_scroll[screen]);
+    lv_label_set_text(home_heading, "HOME");
+    lv_obj_set_style_text_font(home_heading, &lv_font_montserrat_14, 0);
+    lv_obj_set_style_text_color(home_heading, lv_color_hex(0x111111), 0);
+
+    box_score_home_table[screen] = lv_table_create(box_score_scroll[screen]);
+    lv_table_set_col_cnt(box_score_home_table[screen],
+                         BOX_SCORE_COLUMN_COUNT);
+    lv_table_set_col_width(box_score_home_table[screen], 0, 142);
+    for (uint16_t column = 1; column < BOX_SCORE_COLUMN_COUNT; column++) {
+        lv_table_set_col_width(box_score_home_table[screen], column, 44);
+    }
+    lv_obj_set_style_text_font(box_score_home_table[screen],
+                               &lv_font_montserrat_14, LV_PART_ITEMS);
+    lv_obj_set_style_text_color(box_score_home_table[screen],
+                                lv_color_hex(0x111111), LV_PART_ITEMS);
+    lv_obj_set_style_bg_color(box_score_home_table[screen],
+                              lv_color_white(), LV_PART_ITEMS);
+    lv_obj_set_style_border_width(box_score_home_table[screen], 0,
+                                  LV_PART_ITEMS);
+
+    render_box_score(screen);
+}
+
+static void scoreboard_apply_live_update(const live_score_update_t *update,
+                                         int game_no) {
+    box_score_cache_entry_t *cache =
+        find_box_score_cache(update->game_id, update->boxscore_available);
+    bool box_score_updated = update->boxscore_available && cache;
+    if (box_score_updated) {
+        cache->away = update->away_box_score;
+        cache->home = update->home_box_score;
+        cache->available = true;
+    }
+
+    lvgl_port_lock(0);
+
+    if (update->has_scores) {
+        lv_label_set_text_fmt(away_score_label[game_no], "%d",
+                              update->away_score);
+        lv_label_set_text_fmt(home_score_label[game_no], "%d",
+                              update->home_score);
+    }
+
+    if (update->game_finished) {
+        lv_label_set_text(status_label[game_no], "FINAL");
+    } else if (update->game_started && update->has_clock) {
+        if (update->period > 4) {
+            lv_label_set_text_fmt(status_label[game_no], "OT - %s",
+                                  update->display_clock);
+        } else {
+            lv_label_set_text_fmt(status_label[game_no], "Q%d - %s",
+                                  update->period, update->display_clock);
+        }
+    }
+    if (box_score_updated) render_box_score(game_no);
+
+    lvgl_port_unlock();
+
+    if (update->has_scores && update->game_finished) {
+        ESP_LOGI(TAG, "Refreshed game %s screen: %d-%d FINAL",
+                 update->game_id, update->away_score, update->home_score);
+    } else if (update->has_scores && update->game_started &&
+               update->has_clock) {
+        ESP_LOGI(TAG, "Refreshed game %s screen: %d-%d Q%d %s",
+                 update->game_id, update->away_score, update->home_score,
+                 update->period, update->display_clock);
+    } else if (box_score_updated) {
+        ESP_LOGI(TAG, "Refreshed box score for game %s", update->game_id);
+    } else {
+        ESP_LOGI(TAG, "Refreshed summary for game %s (scores unchanged)",
+                 update->game_id);
+    }
+}
 
 bool scoreboard_navigation_init(void) {
     navigation_queue = xQueueCreate(8, sizeof(int));
@@ -41,10 +315,52 @@ void scoreboard_navigate(int direction) {
     }
 }
 
+void scoreboard_toggle_box_score(void) {
+    if (navigation_queue == NULL) {
+        ESP_LOGE(TAG, "Navigation queue has not been initialized");
+        return;
+    }
+
+    int command = NAVIGATE_TOGGLE_BOX_SCORE;
+    if (xQueueSend(navigation_queue, &command, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Ignoring box-score input because the queue is full");
+    }
+}
+
+void scoreboard_scroll_box_score(int direction) {
+    if (navigation_queue == NULL) {
+        ESP_LOGE(TAG, "Navigation queue has not been initialized");
+        return;
+    }
+
+    int command = direction < 0 ? NAVIGATE_SCROLL_UP : NAVIGATE_SCROLL_DOWN;
+    if (xQueueSend(navigation_queue, &command, 0) != pdTRUE) {
+        ESP_LOGW(TAG, "Ignoring box-score scroll because the queue is full");
+    }
+}
+
 void scoreboard_ui_init_batch(game_batch_t batch){
     int batch_count = batch.count;
     if (batch_count > MAX_SCREENS){
         batch_count = MAX_SCREENS;
+    }
+
+    for (int cache_index = 0; cache_index < MAX_SCREENS; cache_index++) {
+        if (box_score_cache[cache_index].game_id[0] == '\0') continue;
+
+        bool game_is_current = false;
+        for (int game_index = 0; game_index < batch_count; game_index++) {
+            if (batch.games[game_index].gameID &&
+                strcmp(box_score_cache[cache_index].game_id,
+                       batch.games[game_index].gameID) == 0) {
+                game_is_current = true;
+                break;
+            }
+        }
+        if (!game_is_current) {
+            memset(&box_score_cache[cache_index], 0,
+                   sizeof(box_score_cache[cache_index]));
+        }
     }
 
     for (int i = 0; i < batch_count; i++){
@@ -72,6 +388,8 @@ void scoreboard_ui_init(int i, game_batch_t batch) {
                            LV_FLEX_ALIGN_SPACE_BETWEEN,
                            LV_FLEX_ALIGN_CENTER,
                            LV_FLEX_ALIGN_CENTER);
+
+    box_score_ui_init(i);
 
     // --- Top: venue ---
     venue_label[i] = lv_label_create(scoreboard_screens[i]);
@@ -158,7 +476,16 @@ void games_list_ui_init(void){
 }
 
 void scoreboard_update(game_stats_t game, int gameNo) {
+    bool game_changed = false;
+    if (game.gameID &&
+        strcmp(box_score_game_ids[gameNo], game.gameID) != 0) {
+        snprintf(box_score_game_ids[gameNo],
+                 sizeof(box_score_game_ids[gameNo]), "%s", game.gameID);
+        game_changed = true;
+    }
+
     lvgl_port_lock(0);
+    if (game_changed) render_box_score(gameNo);
 
     const lv_img_dsc_t *away_logo = get_logo(game.away_team);
     if (away_logo) {
@@ -253,6 +580,8 @@ lv_obj_t* games_list_get_screen(void) {
 void scoreboard_task(void* pVparameters) {
     game_batch_t current_batch = {0};
     int current_screen = 0;
+    uint32_t selection_generation = 0;
+    char published_game_id[ESPN_GAME_ID_SIZE] = {0};
 
     if (xQueueReceive(game_queue, &current_batch, portMAX_DELAY) == pdTRUE){
         scoreboard_ui_init_batch(current_batch);
@@ -265,36 +594,90 @@ void scoreboard_task(void* pVparameters) {
             scoreboard_load_logo(home_logo_img[current_screen],
                                  current_batch.games[current_screen].home_team);
         }
+        publish_selected_game(&current_batch, current_screen,
+                              &selection_generation, published_game_id,
+                              false, false);
     }
 
+    bool box_score_mode = false;
     while(1){
         game_batch_t refreshed_batch;
         if (xQueueReceive(game_queue, &refreshed_batch,
                           pdMS_TO_TICKS(100)) == pdTRUE) {
-            current_batch = refreshed_batch;
-            scoreboard_ui_init_batch(current_batch);
+            game_batch_t previous_batch = current_batch;
+            ESP_LOGI(TAG, "Refreshing all scoreboard screens from 30-second feed (%d games)",
+                     refreshed_batch.count);
+            scoreboard_ui_init_batch(refreshed_batch);
 
-            if (current_batch.count > 0 &&
-                current_screen >= current_batch.count) {
-                current_screen = current_batch.count - 1;
+            if (refreshed_batch.count > 0 &&
+                current_screen >= refreshed_batch.count) {
+                current_screen = refreshed_batch.count - 1;
+            }
+
+            if (refreshed_batch.count > 0) {
                 lvgl_port_lock(0);
-                lv_scr_load(scoreboard_screens[current_screen]);
+                if (box_score_mode) render_box_score(current_screen);
+                lv_scr_load(box_score_mode
+                                ? box_score_screens[current_screen]
+                                : scoreboard_screens[current_screen]);
                 lvgl_port_unlock();
             }
 
-            if (current_batch.count > 0) {
+            publish_selected_game(&refreshed_batch, current_screen,
+                                  &selection_generation, published_game_id,
+                                  true, box_score_mode);
+
+            if (refreshed_batch.count > 0) {
                 scoreboard_load_logo(away_logo_img[current_screen],
-                                     current_batch.games[current_screen].away_team);
+                                     refreshed_batch.games[current_screen].away_team);
                 scoreboard_load_logo(home_logo_img[current_screen],
-                                     current_batch.games[current_screen].home_team);
+                                     refreshed_batch.games[current_screen].home_team);
             }
+
+            current_batch = refreshed_batch;
+            free_game_batch(&previous_batch);
         }
 
-        int direction;
-        while (xQueueReceive(navigation_queue, &direction, 0) == pdTRUE) {
+        int command;
+        while (xQueueReceive(navigation_queue, &command, 0) == pdTRUE) {
             if (current_batch.count == 0) continue;
 
-            current_screen += direction;
+            if (command == NAVIGATE_TOGGLE_BOX_SCORE) {
+                box_score_mode = !box_score_mode;
+                lvgl_port_lock(0);
+                if (box_score_mode) render_box_score(current_screen);
+                lv_scr_load(box_score_mode
+                                ? box_score_screens[current_screen]
+                                : scoreboard_screens[current_screen]);
+                lvgl_port_unlock();
+                publish_selected_game(&current_batch, current_screen,
+                                      &selection_generation,
+                                      published_game_id, false,
+                                      box_score_mode);
+                ESP_LOGI(TAG, "Showing %s for game %s",
+                         box_score_mode ? "box score" : "scoreboard",
+                         current_batch.games[current_screen].gameID);
+                continue;
+            }
+
+            if (command == NAVIGATE_SCROLL_UP ||
+                command == NAVIGATE_SCROLL_DOWN) {
+                if (box_score_mode) {
+                    lvgl_port_lock(0);
+                    lv_obj_scroll_by(box_score_scroll[current_screen], 0,
+                                     command == NAVIGATE_SCROLL_UP ? -72 : 72,
+                                     LV_ANIM_ON);
+                    lvgl_port_unlock();
+                }
+                continue;
+            }
+
+            if (command != NAVIGATE_PREVIOUS &&
+                command != NAVIGATE_NEXT) {
+                continue;
+            }
+
+            current_screen += command;
             if (current_screen < 0) {
                 current_screen = current_batch.count - 1;
             } else if (current_screen >= current_batch.count) {
@@ -302,12 +685,30 @@ void scoreboard_task(void* pVparameters) {
             }
 
             lvgl_port_lock(0);
-            lv_scr_load(scoreboard_screens[current_screen]);
+            if (box_score_mode) render_box_score(current_screen);
+            lv_scr_load(box_score_mode
+                            ? box_score_screens[current_screen]
+                            : scoreboard_screens[current_screen]);
             lvgl_port_unlock();
+            publish_selected_game(&current_batch, current_screen,
+                                  &selection_generation, published_game_id,
+                                  false, box_score_mode);
             scoreboard_load_logo(away_logo_img[current_screen],
                                  current_batch.games[current_screen].away_team);
             scoreboard_load_logo(home_logo_img[current_screen],
                                  current_batch.games[current_screen].home_team);
+        }
+
+        live_score_update_t live_update;
+        while (data_collection_receive_live_update(&live_update, 0)) {
+            if (live_update.selection_generation != selection_generation ||
+                current_screen >= current_batch.count ||
+                !current_batch.games[current_screen].gameID ||
+                strcmp(live_update.game_id,
+                       current_batch.games[current_screen].gameID) != 0) {
+                continue;
+            }
+            scoreboard_apply_live_update(&live_update, current_screen);
         }
     }
 }

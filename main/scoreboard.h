@@ -23,3 +23,5 @@ void scoreboard_task(void* pVparameters);
 
 bool scoreboard_navigation_init(void);
 void scoreboard_navigate(int direction);
+void scoreboard_toggle_box_score(void);
+void scoreboard_scroll_box_score(int direction);
