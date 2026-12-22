@@ -22,8 +22,6 @@
 
 static const char *TAG = "TEAM_LOGO";
 
-extern const lv_img_dsc_t lakers_logo;
-
 typedef struct {
     uint8_t *buffer;
     size_t length;
@@ -247,7 +245,6 @@ const lv_img_dsc_t *get_logo(const char *abbreviation) {
 
     logo_cache_entry_t *entry = find_cache_entry(normalized, false);
     if (entry && entry->pixels) return &entry->image;
-    if (strcmp(normalized, "lal") == 0) return &lakers_logo;
     return NULL;
 }
 
